@@ -1,0 +1,22 @@
+{
+  "name": "bun-wordpress",
+  "module": "src/server.ts",
+  "type": "module",
+  "private": true,
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  },
+  "dependencies": {
+    "@php-wasm/universal": "3.1.51",
+    "bun-php": "^1.0.0"
+  },
+  "scripts": {
+    "setup": "bun run src/setup.ts",
+    "dev": "bun --hot src/server.ts",
+    "start": "bun run src/server.ts",
+    "test": "bun test"
+  }
+}
