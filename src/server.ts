@@ -4,6 +4,29 @@ import { ORIGIN, PORT, SITE } from "./paths";
 
 const BODYLESS = new Set(["GET", "HEAD"]);
 
+/**
+ * Run tasks strictly one at a time.
+ *
+ * There is a single PHP instance. Ordinary concurrent requests do queue inside
+ * PHPRequestHandler, but one suspended in the fetch bridge — waiting on a real
+ * network round trip — holds the interpreter in a state where the next request
+ * fails with a 500 instead of waiting its turn. Serialising out here keeps that
+ * impossible. Static files cost about a millisecond each, so the queue is
+ * effectively free for them.
+ */
+function createQueue() {
+  let tail: Promise<unknown> = Promise.resolve();
+  return function enqueue<T>(task: () => Promise<T>): Promise<T> {
+    // Both handlers, so one rejection cannot stall everything behind it.
+    const result = tail.then(task, task);
+    tail = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  };
+}
+
 /** Translate a PHP response into a `Response`, preserving repeated headers. */
 function toResponse(php: PHPResponse): Response {
   const headers = new Headers();
@@ -20,6 +43,7 @@ function toResponse(php: PHPResponse): Response {
 }
 
 export async function serve(handler: PHPRequestHandler) {
+  const enqueue = createQueue();
   return Bun.serve({
     port: PORT,
     // WordPress installs and admin screens can be slow through wasm.
@@ -36,12 +60,14 @@ export async function serve(handler: PHPRequestHandler) {
         : new Uint8Array(await request.arrayBuffer());
 
       try {
-        const response = await handler.request({
-          url: url.pathname + url.search,
-          method: request.method as "GET",
-          headers,
-          body,
-        });
+        const response = await enqueue(() =>
+          handler.request({
+            url: url.pathname + url.search,
+            method: request.method as "GET",
+            headers,
+            body,
+          }),
+        );
 
         if (response.errors) {
           // Otherwise a PHP fatal is just a blank page in the browser.

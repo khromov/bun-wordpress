@@ -1,5 +1,6 @@
 import { PHPRequestHandler } from "@php-wasm/universal";
 import { createInterpreter } from "bun-php";
+import { createFetchBridge } from "./fetch-bridge";
 import { ORIGIN, WP_DIR, WP_VFS } from "./paths";
 
 /**
@@ -14,7 +15,12 @@ export async function createWordPress(): Promise<PHPRequestHandler> {
     throw new Error("WordPress is not set up yet — run `bun run setup` first.");
   }
 
-  const interpreter = createInterpreter({ phpVersion: "8.5" });
+  const interpreter = createInterpreter({
+    phpVersion: "8.5",
+    // Gives WordPress outbound HTTP: wasm PHP has no sockets, so the
+    // mu-plugin routes wp_remote_* through this handler and out to fetch().
+    spawn: createFetchBridge({ log: Boolean(process.env.BUN_WP_LOG_FETCH) }),
+  });
   // NODEFS: a live view of ./wp, so WordPress reads and writes real files.
   await interpreter.mount(WP_DIR, WP_VFS);
   const php = await interpreter.php();

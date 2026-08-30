@@ -1,6 +1,7 @@
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createInterpreter } from "bun-php";
+import { createFetchBridge } from "./fetch-bridge";
 import {
   CACHE_DIR, DB_FILE, DOWNLOADS, ORIGIN, SITE, SQLITE_PLUGIN, WP_DIR, WP_VFS,
 } from "./paths";
@@ -49,37 +50,109 @@ async function fetchFiles() {
  * which is exactly where the plugin lives — so a verbatim copy resolves itself.
  */
 /**
- * WordPress still runs its wp.org update checks on admin screens even with
- * WP_HTTP_BLOCK_EXTERNAL set, and each blocked request raises a warning. Unhook
- * them so the admin is quiet and fast without a network.
+ * Give WordPress outbound HTTP. PHP compiled to wasm has no sockets, so
+ * `wp_remote_get()` and friends always fail; this routes them through
+ * `shell_exec('bun-fetch ...')`, which bun-php hands to our spawn handler
+ * instead of a real process. See src/fetch-bridge.ts for the other half.
  */
-async function installOfflinePlugin() {
+async function installFetchBridge() {
   await Bun.write(
-    join(WP_DIR, "wp-content/mu-plugins/bun-offline.php"),
+    join(WP_DIR, "wp-content/mu-plugins/bun-fetch.php"),
     `<?php
 /**
- * Plugin Name: Bun offline mode
- * Description: Disables wp.org update checks; php-wasm has no outbound networking.
+ * Plugin Name: Bun fetch bridge
+ * Description: Routes WordPress HTTP requests out through Bun's fetch(); wasm PHP has no sockets.
  */
 
-// admin_init runs the _maybe_update_* wrappers, not the check functions directly.
-remove_action( 'admin_init', '_maybe_update_core' );
-remove_action( 'admin_init', '_maybe_update_plugins' );
-remove_action( 'admin_init', '_maybe_update_themes' );
+add_filter(
+\t'pre_http_request',
+\tfunction ( $preempt, $args, $url ) {
+\t\tif ( false !== $preempt ) {
+\t\t\treturn $preempt;
+\t\t}
 
-// The update screens check again on load, and cron reuses the same names as hooks.
-foreach ( array( 'load-plugins.php', 'load-update.php', 'load-update-core.php' ) as $screen ) {
-\tremove_action( $screen, 'wp_update_plugins' );
-}
-foreach ( array( 'load-themes.php', 'load-update.php', 'load-update-core.php' ) as $screen ) {
-\tremove_action( $screen, 'wp_update_themes' );
-}
-remove_action( 'wp_version_check', 'wp_version_check' );
-remove_action( 'wp_update_plugins', 'wp_update_plugins' );
-remove_action( 'wp_update_themes', 'wp_update_themes' );
+\t\t$headers = isset( $args['headers'] ) ? (array) $args['headers'] : array();
+\t\t$method  = isset( $args['method'] ) ? strtoupper( $args['method'] ) : 'GET';
+\t\t$body    = isset( $args['body'] ) ? $args['body'] : null;
+
+\t\tif ( is_array( $body ) ) {
+\t\t\t$body = http_build_query( $body, '', '&' );
+\t\t\t// Requests would set this itself, but only after pre_http_request has
+\t\t\t// already returned. Without it wp.org answers 400.
+\t\t\t$has_type = false;
+\t\t\tforeach ( array_keys( $headers ) as $name ) {
+\t\t\t\tif ( 0 === strcasecmp( $name, 'content-type' ) ) {
+\t\t\t\t\t$has_type = true;
+\t\t\t\t}
+\t\t\t}
+\t\t\tif ( ! $has_type ) {
+\t\t\t\t$headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+\t\t\t}
+\t\t}
+
+\t\t// A GET body is meaningless and fetch() rejects it outright.
+\t\tif ( 'GET' === $method || 'HEAD' === $method ) {
+\t\t\t$body = null;
+\t\t}
+
+\t\t// base64 in both directions: binary ZIP payloads and arbitrary header
+\t\t// values have to survive a command line without any quoting rules.
+\t\t$payload = base64_encode(
+\t\t\twp_json_encode(
+\t\t\t\tarray(
+\t\t\t\t\t'url'         => $url,
+\t\t\t\t\t'method'      => $method,
+\t\t\t\t\t'headers'     => $headers,
+\t\t\t\t\t'body'        => ( is_string( $body ) && '' !== $body ) ? base64_encode( $body ) : null,
+\t\t\t\t\t'timeout'     => isset( $args['timeout'] ) ? $args['timeout'] : 30,
+\t\t\t\t\t'redirection' => isset( $args['redirection'] ) ? $args['redirection'] : 5,
+\t\t\t\t)
+\t\t\t)
+\t\t);
+
+\t\t$raw = shell_exec( 'bun-fetch ' . $payload );
+\t\tif ( ! is_string( $raw ) || '' === trim( $raw ) ) {
+\t\t\treturn new WP_Error( 'http_request_failed', 'bun-fetch bridge returned no data' );
+\t\t}
+
+\t\t$decoded = json_decode( base64_decode( trim( $raw ) ), true );
+\t\tif ( ! is_array( $decoded ) ) {
+\t\t\treturn new WP_Error( 'http_request_failed', 'bun-fetch bridge returned malformed data' );
+\t\t}
+\t\tif ( isset( $decoded['error'] ) ) {
+\t\t\treturn new WP_Error( 'http_request_failed', $decoded['error'] );
+\t\t}
+
+\t\t$content = base64_decode( $decoded['body'] );
+
+\t\t// download_url() streams plugin and theme ZIPs straight to a temp file.
+\t\tif ( ! empty( $args['stream'] ) && ! empty( $args['filename'] ) ) {
+\t\t\tfile_put_contents( $args['filename'], $content );
+\t\t\t$content = '';
+\t\t}
+
+\t\t$headers = $decoded['headers'];
+\t\tif ( class_exists( '\\WpOrg\\Requests\\Utility\\CaseInsensitiveDictionary' ) ) {
+\t\t\t$headers = new \\WpOrg\\Requests\\Utility\\CaseInsensitiveDictionary( $headers );
+\t\t}
+
+\t\treturn array(
+\t\t\t'headers'  => $headers,
+\t\t\t'body'     => $content,
+\t\t\t'response' => array(
+\t\t\t\t'code'    => $decoded['status'],
+\t\t\t\t'message' => $decoded['statusText'],
+\t\t\t),
+\t\t\t'cookies'  => array(),
+\t\t\t'filename' => isset( $args['filename'] ) ? $args['filename'] : null,
+\t\t);
+\t},
+\t10,
+\t3
+);
 `,
   );
-  log("mu-plugins/bun-offline.php installed");
+  log("mu-plugins/bun-fetch.php installed");
 }
 
 async function installDropIn() {
@@ -129,10 +202,17 @@ $table_prefix = 'wp_';
 define( 'WP_HOME', '${ORIGIN}' );
 define( 'WP_SITEURL', '${ORIGIN}' );
 
-// php-wasm has no outbound networking. Without these, every admin screen
-// stalls waiting on api.wordpress.org and the cron loopback request.
+// WP-Cron fires a loopback HTTP request back into this same server. The fetch
+// bridge makes that reachable, which is exactly the problem: there is one PHP
+// instance, so the loopback would queue behind the request that spawned it.
 define( 'DISABLE_WP_CRON', true );
+
+// A backstop, not a wall: mu-plugins/bun-fetch.php answers on pre_http_request,
+// which WP_Http checks before this. If that plugin ever fails to load, requests
+// fail fast here instead of hanging on a socket that cannot connect.
 define( 'WP_HTTP_BLOCK_EXTERNAL', true );
+
+// Core updates would rewrite the install underneath the running server.
 define( 'AUTOMATIC_UPDATER_DISABLED', true );
 
 // Errors are reported to the server through PHPResponse.errors rather than
@@ -194,7 +274,9 @@ echo "installed user_id=" . $result['user_id'] . "\\n";
 `);
 
   try {
-    const php = createInterpreter({ phpVersion: "8.5" });
+    // The bridge has to be here too: bun-fetch.php is already installed by this
+    // point, and a spawn nothing answers hangs the interpreter for good.
+    const php = createInterpreter({ phpVersion: "8.5", spawn: createFetchBridge() });
     await php.mount(WP_DIR, WP_VFS);
     const { stdout, stderr, exitCode } = await php.cli(["php", `${WP_VFS}/bun-install.php`]);
     if (exitCode !== 0) {
@@ -209,7 +291,7 @@ echo "installed user_id=" . $result['user_id'] . "\\n";
 console.log("Setting up WordPress on Bun\n");
 mkdirSync(CACHE_DIR, { recursive: true });
 await fetchFiles();
-await installOfflinePlugin();
+await installFetchBridge();
 await installDropIn();
 await writeConfig();
 await install();
