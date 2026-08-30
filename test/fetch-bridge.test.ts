@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { createInterpreter } from "bun-php";
-import { BRIDGE_COMMAND, createFetchBridge } from "../src/fetch-bridge";
+import { connectIfNeeded, createSpawnHandler } from "../src/db";
+import { FETCH_COMMAND } from "../src/fetch-bridge";
 import { WP_DIR, WP_VFS } from "../src/paths";
 
 /**
@@ -37,11 +38,21 @@ afterAll(() => echo?.stop(true));
 
 /** Run one PHP snippet against a fresh interpreter wired to the bridge. */
 async function php(code: string, mount = false): Promise<string> {
-  const interpreter = createInterpreter({ phpVersion: "8.5", spawn: createFetchBridge() });
-  if (mount) await interpreter.mount(WP_DIR, WP_VFS);
-  const { stdout, stderr, exitCode } = await interpreter.cli(["php", "-r", code]);
-  if (exitCode !== 0) throw new Error(`PHP exited ${exitCode}: ${stderr}\n${stdout}`);
-  return stdout;
+  // Booting WordPress needs whatever database it was installed against, so the
+  // snippets that mount wp/ get the same handler the real server uses.
+  const mysql = mount ? connectIfNeeded() : undefined;
+  try {
+    const interpreter = createInterpreter({
+      phpVersion: "8.5",
+      spawn: createSpawnHandler({ mysql }),
+    });
+    if (mount) await interpreter.mount(WP_DIR, WP_VFS);
+    const { stdout, stderr, exitCode } = await interpreter.cli(["php", "-r", code]);
+    if (exitCode !== 0) throw new Error(`PHP exited ${exitCode}: ${stderr}\n${stdout}`);
+    return stdout;
+  } finally {
+    await mysql?.end();
+  }
 }
 
 /** Build the base64 payload the mu-plugin sends, so tests exercise the real protocol. */
@@ -60,7 +71,7 @@ test("PHP alone cannot reach the network", async () => {
 
 test("bridges a GET through to fetch()", async () => {
   const out = await php(`
-    $raw = shell_exec("${BRIDGE_COMMAND} " . ${JSON.stringify(payload({ url: origin + "/hello" }))});
+    $raw = shell_exec("${FETCH_COMMAND} " . ${JSON.stringify(payload({ url: origin + "/hello" }))});
     $res = json_decode(base64_decode(trim($raw)), true);
     echo $res["status"], "|", $res["headers"]["x-echo"], "|";
     echo json_decode(base64_decode($res["body"]), true)["method"];
@@ -70,7 +81,7 @@ test("bridges a GET through to fetch()", async () => {
 
 test("bridges a POST body and custom headers", async () => {
   const out = await php(`
-    $raw = shell_exec("${BRIDGE_COMMAND} " . ${JSON.stringify(
+    $raw = shell_exec("${FETCH_COMMAND} " . ${JSON.stringify(
       payload({
         url: origin + "/x",
         method: "POST",
@@ -87,7 +98,7 @@ test("bridges a POST body and custom headers", async () => {
 
 test("preserves binary bodies", async () => {
   const out = await php(`
-    $raw = shell_exec("${BRIDGE_COMMAND} " . ${JSON.stringify(payload({ url: origin + "/binary" }))});
+    $raw = shell_exec("${FETCH_COMMAND} " . ${JSON.stringify(payload({ url: origin + "/binary" }))});
     $res = json_decode(base64_decode(trim($raw)), true);
     echo bin2hex(base64_decode($res["body"]));
   `);
@@ -97,7 +108,7 @@ test("preserves binary bodies", async () => {
 
 test("reports fetch failures as an error rather than hanging", async () => {
   const out = await php(`
-    $raw = shell_exec("${BRIDGE_COMMAND} " . ${JSON.stringify(
+    $raw = shell_exec("${FETCH_COMMAND} " . ${JSON.stringify(
       payload({ url: "http://127.0.0.1:1/nope", timeout: 2 }),
     )});
     $res = json_decode(base64_decode(trim($raw)), true);

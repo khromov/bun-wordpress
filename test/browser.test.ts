@@ -14,7 +14,12 @@ let view: Bun.WebView;
 async function waitFor(expression: string, label: string, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await view.evaluate<boolean>(`!!(${expression})`)) return;
+    // A document swapped mid-navigation has no body yet, and reaching into it
+    // throws rather than returning false — which is just "not ready".
+    const ready = await view
+      .evaluate<boolean>(`!!(${expression})`)
+      .catch(() => false);
+    if (ready) return;
     await Bun.sleep(250);
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);

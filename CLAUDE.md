@@ -1,106 +1,111 @@
+# CLAUDE.md
 
-Default to using Bun instead of Node.js.
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-- Use `bun <file>` instead of `node <file>` or `ts-node <file>`
-- Use `bun test` instead of `jest` or `vitest`
-- Use `bun build <file.html|file.ts|file.css>` instead of `webpack` or `esbuild`
-- Use `bun install` instead of `npm install` or `yarn install` or `pnpm install`
-- Use `bun run <script>` instead of `npm run <script>` or `yarn run <script>` or `pnpm run <script>`
-- Use `bunx <package> <command>` instead of `npx <package> <command>`
-- Bun automatically loads .env, so don't use dotenv.
+## What this is
 
-## APIs
+A real WordPress site served entirely by Bun. PHP 8.5 runs in-process as WebAssembly via
+[`bun-php`](https://github.com/khromov/bun-php); there is no Apache, nginx, PHP-FPM, or MySQL
+client in PHP. Read `README.md` first — it carries the architecture diagram and the reasoning
+behind the constraints below.
 
-- `Bun.serve()` supports WebSockets, HTTPS, and routes. Don't use `express`.
-- `bun:sqlite` for SQLite. Don't use `better-sqlite3`.
-- `Bun.redis` for Redis. Don't use `ioredis`.
-- `Bun.sql` for Postgres. Don't use `pg` or `postgres.js`.
-- `WebSocket` is built-in. Don't use `ws`.
-- Prefer `Bun.file` over `node:fs`'s readFile/writeFile
-- Bun.$`ls` instead of execa.
+## Commands
 
-## Testing
-
-Use `bun test` to run tests.
-
-```ts#index.test.ts
-import { test, expect } from "bun:test";
-
-test("hello world", () => {
-  expect(1).toBe(1);
-});
+```bash
+bun install
+bun run setup            # download + unpack + install WordPress into wp/. Idempotent.
+bun start                # http://localhost:3000, admin/admin at /wp-admin
+bun run dev              # same, with --hot
+bun test                 # all tests
+bun test test/unzip.test.ts             # one file
+bun test -t "bridges a GET"             # one test by name
+bunx tsc --noEmit        # typecheck (no lint step in this repo)
 ```
 
-## Frontend
+MySQL instead of SQLite:
 
-Use HTML imports with `Bun.serve()`. Don't use `vite`. HTML imports fully support React, CSS, Tailwind.
-
-Server:
-
-```ts#index.ts
-import index from "./index.html"
-
-Bun.serve({
-  routes: {
-    "/": index,
-    "/api/users/:id": {
-      GET: (req) => {
-        return new Response(JSON.stringify({ id: req.params.id }));
-      },
-    },
-  },
-  // optional websocket support
-  websocket: {
-    open: (ws) => {
-      ws.send("Hello, world!");
-    },
-    message: (ws, message) => {
-      ws.send(message);
-    },
-    close: (ws) => {
-      // handle close
-    }
-  },
-  development: {
-    hmr: true,
-    console: true,
-  }
-})
+```bash
+docker compose up -d
+WP_DB=mysql bun run setup && WP_DB=mysql bun start
 ```
 
-HTML files can import .tsx, .jsx or .js files directly and Bun's bundler will transpile & bundle automatically. `<link>` tags can point to stylesheets and Bun's CSS bundler will bundle.
+Environment: `PORT` (3000), `WP_DB` (`sqlite` | `mysql`), `BUN_WP_LOG_FETCH=1` to log every
+bridge call, `MYSQL_HOST`/`MYSQL_PORT`/`MYSQL_USER`/`MYSQL_PASSWORD`/`MYSQL_DATABASE`.
+All defaults live in `src/paths.ts` — put new configuration there rather than reading
+`process.env` at the point of use.
 
-```html#index.html
-<html>
-  <body>
-    <h1>Hello, world!</h1>
-    <script type="module" src="./frontend.tsx"></script>
-  </body>
-</html>
-```
+## Architecture
 
-With the following `frontend.tsx`:
+Request path: `Bun.serve()` → serialising queue → `PHPRequestHandler` → PHP wasm.
+`src/server.ts` owns the socket and translates `Request` ⇄ `PHPResponse`; `src/php.ts` boots the
+interpreter, mounts `wp/` at `/wordpress` over NODEFS, and configures the handler so any path
+without a matching file is internally redirected to `index.php` — WordPress's `.htaccess`, in
+TypeScript.
 
-```tsx#frontend.tsx
-import React from "react";
-import { createRoot } from "react-dom/client";
+**The spawn bridge is the central idea.** wasm PHP has no sockets, so anything leaving the
+sandbox goes out through `proc_open`: bun-php routes spawned commands to a JavaScript handler
+instead of a real process, turning `shell_exec('bun-fetch <base64>')` into a function call.
 
-// import .css files directly and it works
-import './index.css';
+- `src/spawn.ts` — the generic router. Splits the command name, base64-decodes the JSON payload,
+  dispatches to a `BridgeRoute`, base64-encodes the reply.
+- `src/fetch-bridge.ts` — the `bun-fetch` route; one `fetch()` per call.
+- `src/mysql-bridge.ts` — the `bun-mysql` route; one statement per call through `Bun.SQL`.
+- `src/db.ts` — assembles the routes into the single `SpawnHandler` the interpreter is given.
 
-const root = createRoot(document.body);
+Each bridge is half TypeScript, half PHP. The PHP halves live in `php/` and are copied into the
+install by `bun run setup`: `bun-fetch.php` is a mu-plugin hooking `pre_http_request`,
+`bun-mysql-db.php` is a `wpdb` subclass installed as the `wp-content/db.php` drop-in. **Edit
+`php/`, never `wp/`** — `wp/` is generated and gitignored, and setup overwrites both files.
 
-export default function Frontend() {
-  return <h1>Hello, world!</h1>;
-}
+`wp/` is real files on disk, so plugins, uploads and the SQLite database can be inspected
+directly (`bun:sqlite` reads `wp/wp-content/database/.ht.sqlite` without going through PHP).
 
-root.render(<Frontend />);
-```
+## Invariants
 
-Then, run index.ts
+These are load-bearing; breaking one produces a hang or an intermittent 500, not a clean error.
 
-```sh
-bun --hot ./index.ts
-```
+- **Every spawn must be answered.** A command with no route, or an exception with no reply, parks
+  the interpreter permanently. `createSpawnRouter` answers even refusals, and defers emission
+  with `queueMicrotask` because PHP attaches its listeners after the child is returned.
+- **Requests are serialised** by the queue in `src/server.ts`. One PHP instance, and a request
+  suspended in the fetch bridge awaiting the network leaves the interpreter in a state where the
+  next one fails with a 500. Do not remove the queue to "add concurrency"; add interpreters.
+- **`cookieStore: false`** — the browser owns the cookie jar. The default server-side store shares
+  one session across every client and swallows `Set-Cookie`.
+- **The MySQL bridge is a transport, not a query builder.** `wpdb` has already built and escaped
+  the SQL, so it goes through `sql.unsafe()` verbatim. Every column is flattened back to a string
+  on the way out because mysqli-backed `wpdb` returns strings and core depends on it.
+- **Adding a `define()` to `wp-config.php` means editing the template in `src/setup.ts`** and
+  deleting `wp/wp-config.php` (or `rm -rf wp/`) to regenerate. Setup skips files that exist.
 
-For more information, read the Bun API docs in `node_modules/bun-types/docs/**.mdx`.
+Re-running setup after a schema or bridge change: `rm -rf wp/` and `bun run setup`. `.cache/`
+holds the downloaded ZIPs and is worth keeping.
+
+## Tests
+
+`bun test` runs four suites, in increasing order of cost. `test/unzip.test.ts` is pure and fast.
+`test/fetch-bridge.test.ts` drives PHP snippets against a local echo server — no internet
+dependency, and new bridges belong here. `test/mysql-bridge.test.ts` does the same against the
+container, skipping itself when it is not running. `test/browser.test.ts` boots the real server
+and drives `Bun.WebView` through login, the block editor and permalinks, writing to
+`screenshots/`; it needs `bun run setup` to have run.
+
+The suite runs against whichever database `wp/` was installed for; `WP_DB=mysql bun test` needs
+`WP_DB=mysql bun run setup` first, and a mismatch fails fast with a message saying so.
+
+## Comments
+
+Use code comments sparingly, this is important.
+
+- Comment the **why**, never the **what** — the code already says what it does, and a comment that restates it just rots. Prefer no comment to an obvious one.
+- **One sentence.** Allow a second only when the why is genuinely incomprehensible without it (a non-obvious constraint, a bug being worked around, an ordering dependency between two calls); never a third. A comment that keeps growing usually means the code needs a better name or a smaller function, not more prose.
+- Do not add comment signatures for new functions unless you need to explain WHY the function is needed.
+- Do not add comments for CSS - ever!
+- Do not add comments to simple functions.
+
+## Bun
+
+Default to Bun over Node.js: `bun <file>`, `bun test`, `bun install`, `bunx`. Bun loads `.env`
+automatically — no `dotenv`. Prefer `Bun.file` over `node:fs` read/write, `Bun.serve()` over
+express, `bun:sqlite` over better-sqlite3, `Bun.SQL` over `mysql2`/`pg`, `Bun.$` over execa.
+API docs are vendored at `node_modules/bun-types/docs/**.mdx`.

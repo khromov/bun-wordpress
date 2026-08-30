@@ -1,25 +1,24 @@
 import { PHPRequestHandler } from "@php-wasm/universal";
 import { createInterpreter } from "bun-php";
-import { createFetchBridge } from "./fetch-bridge";
-import { ORIGIN, WP_DIR, WP_VFS } from "./paths";
+import { connectIfNeeded, createSpawnHandler } from "./db";
+import { assertDriverMatches, ORIGIN, WP_DIR, WP_VFS } from "./paths";
 
 /**
- * Boot PHP and wrap it in a request handler configured for WordPress.
- *
  * `bun-php` hands back the underlying `@php-wasm/universal` PHP instance, which
- * `PHPRequestHandler` drives as a web server: it serves static files straight
- * from the mount and executes `.php` through the interpreter.
+ * `PHPRequestHandler` drives as a web server: static files come straight from
+ * the mount, and `.php` goes through the interpreter.
  */
 export async function createWordPress(): Promise<PHPRequestHandler> {
-  if (!(await Bun.file(`${WP_DIR}/wp-config.php`).exists())) {
-    throw new Error("WordPress is not set up yet — run `bun run setup` first.");
-  }
+  await assertDriverMatches();
 
   const interpreter = createInterpreter({
     phpVersion: "8.5",
-    // Gives WordPress outbound HTTP: wasm PHP has no sockets, so the
-    // mu-plugin routes wp_remote_* through this handler and out to fetch().
-    spawn: createFetchBridge({ log: Boolean(process.env.BUN_WP_LOG_FETCH) }),
+    // wasm PHP has no sockets, so both outbound HTTP and, on MySQL, every
+    // query leave through this handler.
+    spawn: createSpawnHandler({
+      log: Boolean(process.env.BUN_WP_LOG_FETCH),
+      mysql: connectIfNeeded(),
+    }),
   });
   // NODEFS: a live view of ./wp, so WordPress reads and writes real files.
   await interpreter.mount(WP_DIR, WP_VFS);

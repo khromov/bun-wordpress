@@ -1,0 +1,31 @@
+# MySQL for `WP_DB=mysql bun run setup`. The default SQLite setup needs none of
+# this — see README.md.
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: bun-wordpress-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: wordpress
+      MYSQL_DATABASE: wordpress
+      MYSQL_USER: wordpress
+      MYSQL_PASSWORD: wordpress
+    ports:
+      - "3307:3306"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      # WordPress's schema declares datetime columns with a '0000-00-00' default,
+      # which MySQL 8's default strict mode rejects. wpdb::set_sql_mode() strips
+      # these per connection; setting it server-side covers the pool too.
+      - --sql-mode=NO_ENGINE_SUBSTITUTION
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pwordpress"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - mysql-data:/var/lib/mysql
+
+volumes:
+  mysql-data:
