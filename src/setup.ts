@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createInterpreter } from "bun-php";
-import { createMysql, createSpawnHandler } from "./db";
+import { createBridge, createMysql } from "./db";
 import {
   CACHE_DIR, DB_DRIVER, DB_FILE, DOWNLOADS, driverMarker, MYSQL, ORIGIN, PHP_DIR,
   SITE, SQLITE_PLUGIN, WP_DIR, WP_VFS,
@@ -112,9 +112,9 @@ async function writeConfig() {
 
   const intro =
     DB_DRIVER === "mysql"
-      ? `The database is MySQL, reached through wp-content/db.php, which forwards
- * every statement over the Bun bridge. DB_HOST is recorded for reference only:
- * the connection is opened by Bun, not by PHP.`
+      ? `The database is MySQL, reached through wp-content/db.php, which posts
+ * every statement to Bun with post_message_to_js(). DB_HOST is recorded for
+ * reference only: the connection is opened by Bun, not by PHP.`
       : `The database is SQLite, served through the sqlite-database-integration
  * drop-in at wp-content/db.php.`;
 
@@ -227,12 +227,14 @@ $wp_rewrite->flush_rules( true );
 echo "installed user_id=" . $result['user_id'] . "\\n";
 `);
 
-  // The bridges have to be here too: the mu-plugin and db.php are already in
-  // place by this point, and a spawn nothing answers hangs the interpreter.
+  // The bridge has to be here too: db.php and the mu-plugin are already in
+  // place, and with nobody listening the installer's first query fails.
   const mysql = DB_DRIVER === "mysql" ? createMysql() : undefined;
   try {
-    const php = createInterpreter({ phpVersion: "8.5", spawn: createSpawnHandler({ mysql }) });
+    const php = createInterpreter({ phpVersion: "8.5", spawn: "refuse" });
     await php.mount(WP_DIR, WP_VFS);
+    // On the booted instance, before the one cli() call that takes it.
+    (await php.php()).onMessage(createBridge({ mysql }));
     const { stdout, stderr, exitCode } = await php.cli(["php", `${WP_VFS}/bun-install.php`]);
     if (exitCode !== 0) {
       throw new Error(`WordPress install failed (exit ${exitCode})\n${stderr}\n${stdout}`);

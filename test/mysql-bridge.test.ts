@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import type { SQL } from "bun";
 import { createInterpreter } from "bun-php";
-import { createMysql, createSpawnHandler } from "../src/db";
-import { MYSQL_COMMAND } from "../src/mysql-bridge";
+import { createBridge, createMysql } from "../src/db";
+import { MYSQL_ROUTE } from "../src/mysql-bridge";
 
 const TABLE = "bun_bridge_probe";
 
@@ -49,14 +49,12 @@ afterAll(async () => {
   await sql.end();
 });
 
-/** Run PHP with both bridges wired up, the way the server and setup do. */
+/** Run PHP with both routes wired up, the way the server and setup do. */
 async function php(code: string): Promise<string> {
   const bridge = createMysql();
   try {
-    const interpreter = createInterpreter({
-      phpVersion: "8.5",
-      spawn: createSpawnHandler({ mysql: bridge }),
-    });
+    const interpreter = createInterpreter({ phpVersion: "8.5", spawn: "refuse" });
+    (await interpreter.php()).onMessage(createBridge({ mysql: bridge }));
     const { stdout, stderr, exitCode } = await interpreter.cli(["php", "-r", code]);
     if (exitCode !== 0) throw new Error(`PHP exited ${exitCode}: ${stderr}\n${stdout}`);
     return stdout;
@@ -65,10 +63,10 @@ async function php(code: string): Promise<string> {
   }
 }
 
-/** The payload the db.php drop-in builds: base64 JSON wrapping base64 SQL. */
-function payload(statement: string): string {
-  const json = JSON.stringify({ sql: Buffer.from(statement).toString("base64") });
-  return Buffer.from(json).toString("base64");
+/** The message the db.php drop-in posts, as a PHP literal so tests speak the real protocol. */
+function message(statement: string): string {
+  const json = JSON.stringify({ route: MYSQL_ROUTE, sql: statement });
+  return `'${json.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 }
 
 withMysql("PHP reaches MySQL only through the bridge", async () => {
@@ -83,8 +81,7 @@ withMysql("PHP reaches MySQL only through the bridge", async () => {
 
 withMysql("runs a statement and returns rows", async () => {
   const out = await php(`
-    $raw = shell_exec("${MYSQL_COMMAND} " . ${JSON.stringify(payload("select 7 as n, 'abc' as s"))});
-    $res = json_decode(base64_decode(trim($raw)), true);
+    $res = json_decode(post_message_to_js(${message("select 7 as n, 'abc' as s")}), true);
     echo $res["rows"][0]["n"], "|", $res["rows"][0]["s"], "|", implode(",", $res["columns"]);
   `);
   expect(out.trim()).toBe("7|abc|n,s");
@@ -93,8 +90,7 @@ withMysql("runs a statement and returns rows", async () => {
 withMysql("reports insert id and affected rows", async () => {
   const insert = `insert into ${TABLE} (name, content, created, hits) values ('first', 'body', '2024-05-06 07:08:09', 3)`;
   const out = await php(`
-    $raw = shell_exec("${MYSQL_COMMAND} " . ${JSON.stringify(payload(insert))});
-    $res = json_decode(base64_decode(trim($raw)), true);
+    $res = json_decode(post_message_to_js(${message(insert)}), true);
     echo $res["insertId"] > 0 ? "has-id" : "no-id", "|", $res["rowsAffected"];
   `);
   expect(out.trim()).toBe("has-id|1");
@@ -104,10 +100,8 @@ withMysql("hands every column back as a string, like mysqli", async () => {
   // wpdb on mysqli returns strings, and core depends on it — an int id or a
   // Date would break comparisons and maybe_unserialize().
   const out = await php(`
-    $raw = shell_exec("${MYSQL_COMMAND} " . ${JSON.stringify(
-      payload(`select id, name, created, hits from ${TABLE} where name = 'first' limit 1`),
-    )});
-    $row = json_decode(base64_decode(trim($raw)), true)["rows"][0];
+    $res = json_decode(post_message_to_js(${message(`select id, name, created, hits from ${TABLE} where name = 'first' limit 1`)}), true);
+    $row = $res["rows"][0];
     foreach ($row as $key => $value) { echo $key, "=", gettype($value), " "; }
     echo "| created=", $row["created"];
   `);
@@ -119,8 +113,7 @@ withMysql("hands every column back as a string, like mysqli", async () => {
 
 withMysql("reports a SQL error instead of hanging", async () => {
   const out = await php(`
-    $raw = shell_exec("${MYSQL_COMMAND} " . ${JSON.stringify(payload("select * from no_such_table"))});
-    $res = json_decode(base64_decode(trim($raw)), true);
+    $res = json_decode(post_message_to_js(${message("select * from no_such_table")}), true);
     echo isset($res["error"]) ? "error-reported" : "no-error";
   `);
   expect(out.trim()).toBe("error-reported");
@@ -136,10 +129,8 @@ withMysql("survives quotes and unicode round-tripping through the bridge", async
   );
 
   const out = await php(`
-    $raw = shell_exec("${MYSQL_COMMAND} " . ${JSON.stringify(
-      payload(`select content from ${TABLE} where name = 'quoted' limit 1`),
-    )});
-    echo json_decode(base64_decode(trim($raw)), true)["rows"][0]["content"];
+    $res = json_decode(post_message_to_js(${message(`select content from ${TABLE} where name = 'quoted' limit 1`)}), true);
+    echo $res["rows"][0]["content"];
   `);
   expect(out.trim()).toBe(tricky);
 });

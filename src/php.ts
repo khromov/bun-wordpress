@@ -1,6 +1,6 @@
 import { PHPRequestHandler } from "@php-wasm/universal";
 import { createInterpreter } from "bun-php";
-import { connectIfNeeded, createSpawnHandler } from "./db";
+import { connectIfNeeded, createBridge } from "./db";
 import { assertDriverMatches, ORIGIN, WP_DIR, WP_VFS } from "./paths";
 
 /**
@@ -11,18 +11,16 @@ import { assertDriverMatches, ORIGIN, WP_DIR, WP_VFS } from "./paths";
 export async function createWordPress(): Promise<PHPRequestHandler> {
   await assertDriverMatches();
 
-  const interpreter = createInterpreter({
-    phpVersion: "8.5",
-    // wasm PHP has no sockets, so both outbound HTTP and, on MySQL, every
-    // query leave through this handler.
-    spawn: createSpawnHandler({
-      log: Boolean(process.env.BUN_WP_LOG_FETCH),
-      mysql: connectIfNeeded(),
-    }),
-  });
+  // Nothing spawns any more; "refuse" turns a stray exec() into exit 1 instead of a hang.
+  const interpreter = createInterpreter({ phpVersion: "8.5", spawn: "refuse" });
   // NODEFS: a live view of ./wp, so WordPress reads and writes real files.
   await interpreter.mount(WP_DIR, WP_VFS);
   const php = await interpreter.php();
+  // wasm PHP has no sockets, so outbound HTTP and, on MySQL, every query leave
+  // through this listener.
+  php.onMessage(
+    createBridge({ log: Boolean(process.env.BUN_WP_LOG_FETCH), mysql: connectIfNeeded() }),
+  );
 
   return new PHPRequestHandler({
     php,

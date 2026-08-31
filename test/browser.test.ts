@@ -160,9 +160,9 @@ test("unknown paths 404 through index.php", async () => {
   expect(await res.text()).toContain("</html>");
 });
 
-test("a request suspended in the fetch bridge does not 500 the next one", async () => {
-  // A slow endpoint keeps PHP parked inside the spawn handler, which is the
-  // exact window where a second request used to come back as a 500.
+test("a request suspended in the message bridge does not 500 the next one", async () => {
+  // A slow endpoint keeps PHP suspended inside the message listener, which is
+  // the exact window where a second request used to come back as a 500.
   const slow = Bun.serve({
     port: 0,
     async fetch() {
@@ -174,10 +174,8 @@ test("a request suspended in the fetch bridge does not 500 the next one", async 
   await Bun.write(
     probe,
     `<?php
-    $payload = base64_encode(json_encode(array("url" => "http://localhost:${slow.port}/")));
-    $raw = shell_exec("bun-fetch " . $payload);
-    $res = json_decode(base64_decode(trim($raw)), true);
-    echo "bridge:", base64_decode($res["body"]);
+    $reply = post_message_to_js(json_encode(array("route" => "fetch", "url" => "http://localhost:${slow.port}/")));
+    echo "bridge:", substr($reply, strpos($reply, "\n") + 1);
   `,
   );
 

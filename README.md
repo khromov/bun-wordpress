@@ -32,9 +32,9 @@ Bun.serve()  ──►  queue  ──►  PHPRequestHandler  ──►  PHP 8.5 
    :3000                      routing, static           NODEFS mount
                               files, permalinks         /wordpress ⇄ ./wp
                                                               │
-                                                    spawn bridge (no sockets)
-                                                         ├── bun-fetch ──► fetch()
-                                                         └── bun-mysql ──► Bun.SQL
+                                                   message bridge (no sockets)
+                                                         ├── fetch ──► fetch()
+                                                         └── mysql ──► Bun.SQL
 ```
 
 `bun-php` exposes the underlying [`@php-wasm/universal`](https://www.npmjs.com/package/@php-wasm/universal)
@@ -51,30 +51,32 @@ inspect. The database is readable with `bun:sqlite` without going through PHP at
 | `src/setup.ts` | Downloads, unpacks and installs WordPress. Idempotent. |
 | `src/unzip.ts` | Dependency-free ZIP extractor (`Bun.Archive` is tar-only). |
 | `src/php.ts` | Boots PHP, mounts `wp/`, configures the request handler. |
-| `src/spawn.ts` | Routes PHP's `proc_open` calls to JavaScript. |
-| `src/fetch-bridge.ts` | The `bun-fetch` route — outbound HTTP. |
-| `src/mysql-bridge.ts` | The `bun-mysql` route — one statement per call. |
+| `src/bridge.ts` | Routes PHP's `post_message_to_js()` calls to JavaScript. |
+| `src/fetch-bridge.ts` | The `fetch` route — outbound HTTP. |
+| `src/mysql-bridge.ts` | The `mysql` route — one statement per call. |
 | `src/server.ts` | The `Bun.serve()` ⇄ PHP bridge. |
 | `php/` | The PHP halves of both bridges, copied into `wp/` by setup. |
 
-## The spawn bridge
+## The message bridge
 
 PHP compiled to WebAssembly has no sockets. `curl` and `file_get_contents()` cannot reach
 the network — which breaks the plugin and theme directories — and `mysqli` cannot reach a
 database server however it is configured.
 
-`proc_open` is the way out. bun-php routes spawned commands to a JavaScript handler rather
-than a real process, so `shell_exec('bun-fetch <base64>')` is really a function call. Two
-routes are built on that:
+php-wasm's `post_message_to_js()` is the way out. It hands a string to a JavaScript listener
+registered with `php.onMessage()` and suspends PHP until the listener's promise settles, so
+from PHP's side it is an ordinary function that returns a string. Two routes are built on that:
 
-- **`bun-fetch`** — a mu-plugin hooks `pre_http_request` and hands over whatever WordPress
-  was about to send. Browsing *and installing* plugins from wordpress.org both work.
-- **`bun-mysql`** — a `wpdb` subclass installed as the `wp-content/db.php` drop-in forwards
-  each statement to `Bun.SQL`. It is a transport, not a translation layer: WordPress's SQL
-  reaches MySQL exactly as written.
+- **`fetch`** — a mu-plugin hooks `pre_http_request` and hands over whatever WordPress was
+  about to send. Browsing *and installing* plugins from wordpress.org both work.
+- **`mysql`** — a `wpdb` subclass installed as the `wp-content/db.php` drop-in forwards each
+  statement to `Bun.SQL`. It is a transport, not a translation layer: WordPress's SQL reaches
+  MySQL exactly as written.
 
-Payloads are base64 in both directions, so binary ZIPs, arbitrary headers and quoted SQL
-survive without shell quoting. `BUN_WP_LOG_FETCH=1` logs every call either route makes.
+Requests are JSON with a `route` field. Replies are JSON — or, for `fetch`, one JSON line of
+status and headers followed by the raw response body, so a plugin ZIP crosses as bytes. Only an
+outbound request body is base64, being the one field that may be binary. A round trip costs
+about 0.02 ms. `BUN_WP_LOG_FETCH=1` logs every call either route makes.
 
 ## Tests
 
@@ -93,7 +95,7 @@ renders at its pretty permalink — writing screenshots to `screenshots/` along 
 
 ## Notes
 
-- Requests are **serialised**. There is one PHP instance, and one parked in the fetch bridge
+- Requests are **serialised**. There is one PHP instance, and one suspended in the bridge
   awaiting the network holds the interpreter in a state where the next request fails with a
   500. Static files cost about a millisecond each, so the queue is effectively free.
 - `WP_HTTP_BLOCK_EXTERNAL` is still set, as a backstop rather than a wall: `pre_http_request`
@@ -107,4 +109,5 @@ renders at its pretty permalink — writing screenshots to `screenshots/` along 
   columns defaulting to `0000-00-00`, which MySQL 8's default strict mode rejects;
   `wpdb::set_sql_mode()` strips those modes per connection, and setting it server-side
   covers the pool too.
-- `wp/` and `.cache/` are gitignored; `bun run setup` recreates them.
+- `wp/` and `.cache/` are gitignored; `bun run setup` recreates them. An install from before
+  the message bridge needs `rm -rf wp/ && bun run setup`.
