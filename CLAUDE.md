@@ -18,7 +18,7 @@ bun start                # http://localhost:3000, admin/admin at /wp-admin
 bun run dev              # same, with --hot
 bun test                 # all tests
 bun test test/unzip.test.ts             # one file
-bun test -t "bridges a GET"             # one test by name
+bun test -t "reaches a local server"    # one test by name
 bunx tsc --noEmit        # typecheck (no lint step in this repo)
 ```
 
@@ -29,8 +29,8 @@ docker compose up -d
 WP_DB=mysql bun run setup && WP_DB=mysql bun start
 ```
 
-Environment: `PORT` (3000), `WP_DB` (`sqlite` | `mysql`), `BUN_WP_LOG_FETCH=1` to log every
-bridge call, `MYSQL_HOST`/`MYSQL_PORT`/`MYSQL_USER`/`MYSQL_PASSWORD`/`MYSQL_DATABASE`.
+Environment: `PORT` (3000), `WP_DB` (`sqlite` | `mysql`), `BUN_WP_LOG_NET=1` to log every
+socket PHP opens, `MYSQL_HOST`/`MYSQL_PORT`/`MYSQL_USER`/`MYSQL_PASSWORD`/`MYSQL_DATABASE`.
 All defaults live in `src/paths.ts` — put new configuration there rather than reading
 `process.env` at the point of use.
 
@@ -42,51 +42,59 @@ interpreter, mounts `wp/` at `/wordpress` over NODEFS, and configures the handle
 without a matching file is internally redirected to `index.php` — WordPress's `.htaccess`, in
 TypeScript.
 
-**The spawn bridge is the central idea.** wasm PHP has no sockets, so anything leaving the
-sandbox goes out through `proc_open`: bun-php routes spawned commands to a JavaScript handler
-instead of a real process, turning `shell_exec('bun-fetch <base64>')` into a function call.
+**The socket shim is the central idea.** wasm PHP has `curl`, `openssl` and `mysqli` compiled
+in, and Emscripten's socket layer routes every `connect()` to a WebSocket constructor. `src/net.ts`
+supplies `TcpSocket`, a class with that constructor's shape backed by `Bun.connect()`, and
+`socketLoader()` injects it through Emscripten's `websocket.decorator` option by wrapping the
+build module's `init()` — bun-php's `loader` option is the only way in, since bun-php passes no
+Emscripten options of its own. WordPress then runs unmodified: `WP_Http_Curl` for HTTP, stock
+`wpdb` over `mysqlnd` for MySQL. `src/php.ts` `runtimeOptions()` is the one place the loader,
+the CA ini entries and `spawn: "refuse"` are assembled; the server, setup and tests all use it.
 
-- `src/spawn.ts` — the generic router. Splits the command name, base64-decodes the JSON payload,
-  dispatches to a `BridgeRoute`, base64-encodes the reply.
-- `src/fetch-bridge.ts` — the `bun-fetch` route; one `fetch()` per call.
-- `src/mysql-bridge.ts` — the `bun-mysql` route; one statement per call through `Bun.SQL`.
-- `src/db.ts` — assembles the routes into the single `SpawnHandler` the interpreter is given.
-
-Each bridge is half TypeScript, half PHP. The PHP halves live in `php/` and are copied into the
-install by `bun run setup`: `bun-fetch.php` is a mu-plugin hooking `pre_http_request`,
-`bun-mysql-db.php` is a `wpdb` subclass installed as the `wp-content/db.php` drop-in. **Edit
-`php/`, never `wp/`** — `wp/` is generated and gitignored, and setup overwrites both files.
-
-`wp/` is real files on disk, so plugins, uploads and the SQLite database can be inspected
-directly (`bun:sqlite` reads `wp/wp-content/database/.ht.sqlite` without going through PHP).
+Nothing of ours is installed into `wp/`: it is generated and gitignored, and real files on disk,
+so plugins, uploads and the SQLite database can be inspected directly (`bun:sqlite` reads
+`wp/wp-content/database/.ht.sqlite` without going through PHP).
 
 ## Invariants
 
 These are load-bearing; breaking one produces a hang or an intermittent 500, not a clean error.
 
-- **Every spawn must be answered.** A command with no route, or an exception with no reply, parks
-  the interpreter permanently. `createSpawnRouter` answers even refusals, and defers emission
-  with `queueMicrotask` because PHP attaches its listeners after the child is returned.
+- **The shim must settle every socket.** Each failure path sets `readyState` to `CLOSED` and
+  emits `error` and `close` — deferred a microtask, because the glue attaches its listeners
+  right after construction — or PHP polls the socket until its timeout. `message` events must
+  pass `isBinary = true` or the glue drops them.
+- **php-wasm's `connect()` never fails.** `__syscall_connect` is not a suspending import in the
+  JSPI build, so it returns 0 before the socket settles; refusal is only visible later through
+  `poll` and `SO_ERROR`. That is why a dead port costs curl its connect timeout — it is in the
+  glue, not the shim.
 - **Requests are serialised** by the queue in `src/server.ts`. One PHP instance, and a request
-  suspended in the fetch bridge awaiting the network leaves the interpreter in a state where the
-  next one fails with a 500. Do not remove the queue to "add concurrency"; add interpreters.
+  suspended on a socket awaiting the network leaves the interpreter in a state where the next
+  one fails with a 500. Do not remove the queue to "add concurrency"; add interpreters. A
+  loopback request into this server queues behind its own caller — keep `DISABLE_WP_CRON`.
 - **`cookieStore: false`** — the browser owns the cookie jar. The default server-side store shares
   one session across every client and swallows `Set-Cookie`.
-- **The MySQL bridge is a transport, not a query builder.** `wpdb` has already built and escaped
-  the SQL, so it goes through `sql.unsafe()` verbatim. Every column is flattened back to a string
-  on the way out because mysqli-backed `wpdb` returns strings and core depends on it.
+- **HTTPS needs the CA bundle at `wp-includes/certificates/ca-bundle.crt`** — WordPress's own,
+  which `WP_Http` hands to curl itself and `runtimeOptions()` points raw PHP at through
+  `openssl.cafile`/`curl.cainfo`. Without `wp/` mounted, PHP HTTPS fails on verification.
+- **Every hostname resolves to a placeholder `172.29.x.x` inside wasm**, which WordPress's
+  `wp_safe_remote_get()` treats as private. The generated `wp-config.php` pre-seeds
+  `$wp_filter['http_request_host_is_external']` to trust hostnames (literal IPs keep the
+  check); without it plugin downloads fail with "A valid URL was not provided".
+- **MySQL runs with TLS off** (`--tls-version=` in `docker-compose.yml`) so mysqlnd does not
+  negotiate it inside wasm per request; `caching_sha2_password` then uses the server's RSA key
+  exchange over plaintext, which the compiled-in OpenSSL handles.
 - **Adding a `define()` to `wp-config.php` means editing the template in `src/setup.ts`** and
   deleting `wp/wp-config.php` (or `rm -rf wp/`) to regenerate. Setup skips files that exist.
 
-Re-running setup after a schema or bridge change: `rm -rf wp/` and `bun run setup`. `.cache/`
-holds the downloaded ZIPs and is worth keeping.
+Re-running setup after a schema change: `rm -rf wp/` and `bun run setup`. `.cache/` holds the
+downloaded ZIPs and is worth keeping.
 
 ## Tests
 
 `bun test` runs four suites, in increasing order of cost. `test/unzip.test.ts` is pure and fast.
-`test/fetch-bridge.test.ts` drives PHP snippets against a local echo server — no internet
-dependency, and new bridges belong here. `test/mysql-bridge.test.ts` does the same against the
-container, skipping itself when it is not running. `test/browser.test.ts` boots the real server
+`test/network.test.ts` drives PHP snippets against a local echo server — no internet
+dependency, and anything about the shim belongs here. `test/mysql.test.ts` does the same against
+the container over `mysqli`, skipping itself when it is not running. `test/browser.test.ts` boots the real server
 and drives `Bun.WebView` through login, the block editor and permalinks, writing to
 `screenshots/`; it needs `bun run setup` to have run.
 
