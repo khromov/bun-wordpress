@@ -1,10 +1,10 @@
 import type { SQL } from "bun";
-import type { BridgeRoute } from "./spawn";
+import type { BridgeRoute } from "./bridge";
 
-/** The command name the db.php drop-in invokes. */
-export const MYSQL_COMMAND = "bun-mysql";
+/** The route the db.php drop-in posts to. */
+export const MYSQL_ROUTE = "mysql";
 
-/** `sql` is base64, so json_encode() cannot choke on bytes inside post content. */
+/** Plain text: `Bun.SQL` takes a string, so nothing non-UTF-8 could reach MySQL anyway. */
 export type MysqlRequest = { sql: string };
 
 export type MysqlResult = {
@@ -39,7 +39,7 @@ function toMysqlString(value: unknown): string | null {
 /** A transport, not a query builder: `wpdb` has already built and escaped the SQL. */
 export function createMysqlRoute(sql: SQL, options: { log?: boolean } = {}): BridgeRoute {
   return (async (request: MysqlRequest) => {
-    const statement = Buffer.from(request.sql, "base64").toString("utf8");
+    const statement = request.sql;
     if (options.log) console.log(`  mysql ${statement.slice(0, 120).replace(/\s+/g, " ")}`);
 
     const result = await sql.unsafe(statement);

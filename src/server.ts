@@ -8,11 +8,11 @@ const BODYLESS = new Set(["GET", "HEAD"]);
  * Run tasks strictly one at a time.
  *
  * There is a single PHP instance. Ordinary concurrent requests do queue inside
- * PHPRequestHandler, but one suspended in the fetch bridge — waiting on a real
- * network round trip — holds the interpreter in a state where the next request
- * fails with a 500 instead of waiting its turn. Serialising out here keeps that
- * impossible. Static files cost about a millisecond each, so the queue is
- * effectively free for them.
+ * PHPRequestHandler, but one suspended in the message bridge — waiting on a
+ * real network round trip — holds the interpreter in a state where the next
+ * request fails with a 500 instead of waiting its turn. Serialising out here
+ * keeps that impossible. Static files cost about a millisecond each, so the
+ * queue is effectively free for them.
  */
 function createQueue() {
   let tail: Promise<unknown> = Promise.resolve();

@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import type { MessageListener } from "@php-wasm/universal";
 import { createInterpreter } from "bun-php";
-import { connectIfNeeded, createSpawnHandler } from "../src/db";
-import { FETCH_COMMAND } from "../src/fetch-bridge";
+import { createMessageRouter } from "../src/bridge";
+import { connectIfNeeded, createBridge } from "../src/db";
+import { FETCH_ROUTE } from "../src/fetch-bridge";
 import { WP_DIR, WP_VFS } from "../src/paths";
 
 /**
@@ -37,17 +39,18 @@ beforeAll(() => {
 afterAll(() => echo?.stop(true));
 
 /** Run one PHP snippet against a fresh interpreter wired to the bridge. */
-async function php(code: string, mount = false): Promise<string> {
+async function php(
+  code: string,
+  { mount = false, bridge }: { mount?: boolean; bridge?: MessageListener } = {},
+): Promise<string> {
   // Booting WordPress needs whatever database it was installed against, so the
-  // snippets that mount wp/ get the same handler the real server uses.
+  // snippets that mount wp/ get the same listener the real server uses.
   const mysql = mount ? connectIfNeeded() : undefined;
   try {
-    const interpreter = createInterpreter({
-      phpVersion: "8.5",
-      spawn: createSpawnHandler({ mysql }),
-    });
+    const interpreter = createInterpreter({ phpVersion: "8.5", spawn: "refuse" });
     if (mount) await interpreter.mount(WP_DIR, WP_VFS);
-    const { stdout, stderr, exitCode } = await interpreter.cli(["php", "-r", code]);
+    (await interpreter.php()).onMessage(bridge ?? createBridge({ mysql }));
+    const { stdout, stderr, exitCode } = await interpreter.cli(["php", "-r", REPLY + code]);
     if (exitCode !== 0) throw new Error(`PHP exited ${exitCode}: ${stderr}\n${stdout}`);
     return stdout;
   } finally {
@@ -55,10 +58,19 @@ async function php(code: string, mount = false): Promise<string> {
   }
 }
 
-/** Build the base64 payload the mu-plugin sends, so tests exercise the real protocol. */
-function payload(request: Record<string, unknown>): string {
-  return Buffer.from(JSON.stringify(request)).toString("base64");
+/** The message the mu-plugin posts, as a PHP literal so tests speak the real protocol. */
+function message(request: Record<string, unknown>): string {
+  return `'${JSON.stringify(request).replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 }
+
+/** Splits a fetch reply the way the mu-plugin does: one JSON line, then the raw body. */
+const REPLY = `
+  function reply($raw) {
+    $nl = strpos($raw, "\\n");
+    if ($nl === false) return array(json_decode($raw, true), "");
+    return array(json_decode(substr($raw, 0, $nl), true), substr($raw, $nl + 1));
+  }
+`;
 
 test("PHP alone cannot reach the network", async () => {
   // The premise of the whole bridge: without it there are no sockets.
@@ -71,54 +83,54 @@ test("PHP alone cannot reach the network", async () => {
 
 test("bridges a GET through to fetch()", async () => {
   const out = await php(`
-    $raw = shell_exec("${FETCH_COMMAND} " . ${JSON.stringify(payload({ url: origin + "/hello" }))});
-    $res = json_decode(base64_decode(trim($raw)), true);
-    echo $res["status"], "|", $res["headers"]["x-echo"], "|";
-    echo json_decode(base64_decode($res["body"]), true)["method"];
+    [$head, $body] = reply(post_message_to_js(${message({ route: FETCH_ROUTE, url: origin + "/hello" })}));
+    echo $head["status"], "|", $head["headers"]["x-echo"], "|", json_decode($body, true)["method"];
   `);
   expect(out.trim()).toBe("200|yes|GET");
 });
 
 test("bridges a POST body and custom headers", async () => {
   const out = await php(`
-    $raw = shell_exec("${FETCH_COMMAND} " . ${JSON.stringify(
-      payload({
-        url: origin + "/x",
-        method: "POST",
-        headers: { "x-custom": "abc", "Content-Type": "application/x-www-form-urlencoded" },
-        body: Buffer.from("a=1&b=2").toString("base64"),
-      }),
-    )});
-    $res  = json_decode(base64_decode(trim($raw)), true);
-    $echo = json_decode(base64_decode($res["body"]), true);
+    [$head, $body] = reply(post_message_to_js(${message({
+      route: FETCH_ROUTE,
+      url: origin + "/x",
+      method: "POST",
+      headers: { "x-custom": "abc", "Content-Type": "application/x-www-form-urlencoded" },
+      body: Buffer.from("a=1&b=2").toString("base64"),
+    })}));
+    $echo = json_decode($body, true);
     echo $echo["method"], "|", $echo["custom"], "|", $echo["body"];
   `);
   expect(out.trim()).toBe("POST|abc|a=1&b=2");
 });
 
-test("preserves binary bodies", async () => {
+test("hands the body back as raw bytes", async () => {
   const out = await php(`
-    $raw = shell_exec("${FETCH_COMMAND} " . ${JSON.stringify(payload({ url: origin + "/binary" }))});
-    $res = json_decode(base64_decode(trim($raw)), true);
-    echo bin2hex(base64_decode($res["body"]));
+    [$head, $body] = reply(post_message_to_js(${message({ route: FETCH_ROUTE, url: origin + "/binary" })}));
+    echo bin2hex($body);
   `);
-  // Byte-for-byte, including the invalid UTF-8 sequence.
+  // Byte-for-byte, including the invalid UTF-8 sequence, with no encoding in between.
   expect(out.trim()).toBe("504b0304ff00fe");
+});
+
+test("a HEAD reply carries an empty body through the framing", async () => {
+  const out = await php(`
+    [$head, $body] = reply(post_message_to_js(${message({ route: FETCH_ROUTE, url: origin + "/h", method: "HEAD" })}));
+    echo $head["status"], "|", $body === "" ? "empty" : bin2hex($body);
+  `);
+  expect(out.trim()).toBe("200|empty");
 });
 
 test("reports fetch failures as an error rather than hanging", async () => {
   const out = await php(`
-    $raw = shell_exec("${FETCH_COMMAND} " . ${JSON.stringify(
-      payload({ url: "http://127.0.0.1:1/nope", timeout: 2 }),
-    )});
-    $res = json_decode(base64_decode(trim($raw)), true);
-    echo isset($res["error"]) ? "error-reported" : "no-error";
+    [$head] = reply(post_message_to_js(${message({ route: FETCH_ROUTE, url: "http://127.0.0.1:1/nope", timeout: 2 })}));
+    echo isset($head["error"]) ? "error-reported" : "no-error";
   `);
   expect(out.trim()).toBe("error-reported");
 });
 
-test("WordPress wp_remote_get() works through the mu-plugin", async () => {
-  // The full path: WP_Http -> pre_http_request -> mu-plugin -> shell_exec -> fetch.
+test("WordPress wp_remote_post() works through the mu-plugin", async () => {
+  // The full path: WP_Http -> pre_http_request -> mu-plugin -> post_message_to_js -> fetch.
   const out = await php(
     `
     define("WP_USE_THEMES", false);
@@ -129,19 +141,35 @@ test("WordPress wp_remote_get() works through the mu-plugin", async () => {
     echo wp_remote_retrieve_response_code($res), "|", $echo["method"], "|", $echo["body"], "|";
     echo str_contains((string) $echo["contentType"], "urlencoded") ? "typed" : "untyped";
   `,
-    true,
+    { mount: true },
   );
   // An array body must arrive form-encoded and typed, or wp.org answers 400.
   expect(out.trim()).toBe("200|POST|k=v|typed");
 });
 
-test("an unrecognised spawn is answered rather than left hanging", async () => {
-  // A spawn nothing replies to parks the interpreter permanently, so the
-  // handler must answer even commands it does not understand.
+test("an unknown route or a malformed message is answered, not left hanging", async () => {
   const out = await php(`
-    $raw = shell_exec("some-other-binary --flag");
-    $res = json_decode(base64_decode(trim((string) $raw)), true);
-    echo isset($res["error"]) ? "refused" : "unexpected";
+    $a = json_decode(post_message_to_js('{"route":"some-other-thing"}'), true);
+    $b = json_decode(post_message_to_js('not json at all'), true);
+    echo isset($a["error"]) ? "refused" : "unexpected", "|", isset($b["error"]) ? "refused" : "unexpected";
   `);
-  expect(out.trim()).toBe("refused");
+  expect(out.trim()).toBe("refused|refused");
+});
+
+test("a route that throws is answered with the error, not NULL", async () => {
+  // Uncaught, a listener exception reaches PHP as NULL with the stack only on
+  // the console; the router has to turn it into a reply.
+  const bridge = createMessageRouter({
+    boom: async () => {
+      throw new Error("kaboom");
+    },
+  });
+  const out = await php(
+    `
+    $reply = post_message_to_js('{"route":"boom"}');
+    echo is_string($reply) ? json_decode($reply, true)["error"] : "null-reply";
+  `,
+    { bridge },
+  );
+  expect(out.trim()).toContain("kaboom");
 });

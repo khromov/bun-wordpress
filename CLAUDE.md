@@ -42,15 +42,18 @@ interpreter, mounts `wp/` at `/wordpress` over NODEFS, and configures the handle
 without a matching file is internally redirected to `index.php` — WordPress's `.htaccess`, in
 TypeScript.
 
-**The spawn bridge is the central idea.** wasm PHP has no sockets, so anything leaving the
-sandbox goes out through `proc_open`: bun-php routes spawned commands to a JavaScript handler
-instead of a real process, turning `shell_exec('bun-fetch <base64>')` into a function call.
+**The message bridge is the central idea.** wasm PHP has no sockets, so anything leaving the
+sandbox goes out through `post_message_to_js()`: php-wasm hands the string to the listener
+registered with `php.onMessage()` and suspends PHP until its promise settles, so a call from
+PHP is an awaited function call in JavaScript.
 
-- `src/spawn.ts` — the generic router. Splits the command name, base64-decodes the JSON payload,
-  dispatches to a `BridgeRoute`, base64-encodes the reply.
-- `src/fetch-bridge.ts` — the `bun-fetch` route; one `fetch()` per call.
-- `src/mysql-bridge.ts` — the `bun-mysql` route; one statement per call through `Bun.SQL`.
-- `src/db.ts` — assembles the routes into the single `SpawnHandler` the interpreter is given.
+- `src/bridge.ts` — the generic router. Parses the JSON envelope, dispatches on `route` to a
+  `BridgeRoute`, answers with JSON or raw bytes.
+- `src/fetch-bridge.ts` — the `fetch` route; one `fetch()` per call. Replies with one JSON line
+  of status and headers, then the body byte for byte.
+- `src/mysql-bridge.ts` — the `mysql` route; one statement per call through `Bun.SQL`.
+- `src/db.ts` — assembles the routes into the single `MessageListener` registered on the
+  interpreter's PHP instance.
 
 Each bridge is half TypeScript, half PHP. The PHP halves live in `php/` and are copied into the
 install by `bun run setup`: `bun-fetch.php` is a mu-plugin hooking `pre_http_request`,
@@ -64,11 +67,17 @@ directly (`bun:sqlite` reads `wp/wp-content/database/.ht.sqlite` without going t
 
 These are load-bearing; breaking one produces a hang or an intermittent 500, not a clean error.
 
-- **Every spawn must be answered.** A command with no route, or an exception with no reply, parks
-  the interpreter permanently. `createSpawnRouter` answers even refusals, and defers emission
-  with `queueMicrotask` because PHP attaches its listeners after the child is returned.
+- **One listener, and it always answers.** `createMessageRouter` is the only `onMessage` listener
+  (php-wasm takes the first truthy reply) and catches everything: a throw reaches PHP as `NULL`
+  with the stack only on the console, and no reply at all as `""`; the PHP halves report both as
+  bridge errors. Requests are UTF-8 JSON with no raw NUL — the glue reads a C string — which
+  `json_encode` guarantees; replies may be bytes.
+- **Register the listener on `await interpreter.php()` after `mount()` and before the single
+  `cli()`.** `cli()` exits that instance when the command ends, and a second `cli()` boots a
+  fresh one with no listener. `spawn: "refuse"` stays on every interpreter so a stray `exec()`
+  fails fast instead of hanging.
 - **Requests are serialised** by the queue in `src/server.ts`. One PHP instance, and a request
-  suspended in the fetch bridge awaiting the network leaves the interpreter in a state where the
+  suspended in the bridge awaiting the network leaves the interpreter in a state where the
   next one fails with a 500. Do not remove the queue to "add concurrency"; add interpreters.
 - **`cookieStore: false`** — the browser owns the cookie jar. The default server-side store shares
   one session across every client and swallows `Set-Cookie`.
@@ -85,7 +94,7 @@ holds the downloaded ZIPs and is worth keeping.
 
 `bun test` runs four suites, in increasing order of cost. `test/unzip.test.ts` is pure and fast.
 `test/fetch-bridge.test.ts` drives PHP snippets against a local echo server — no internet
-dependency, and new bridges belong here. `test/mysql-bridge.test.ts` does the same against the
+dependency, and new routes belong here. `test/mysql-bridge.test.ts` does the same against the
 container, skipping itself when it is not running. `test/browser.test.ts` boots the real server
 and drives `Bun.WebView` through login, the block editor and permalinks, writing to
 `screenshots/`; it needs `bun run setup` to have run.
