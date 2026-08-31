@@ -16,11 +16,13 @@ export const WP_VFS = "/wordpress";
 export const PORT = Number(process.env.PORT ?? 3000);
 export const ORIGIN = `http://localhost:${PORT}`;
 
+export const LOG_NET = Boolean(process.env.BUN_WP_LOG_NET);
+
+/** WordPress's own Mozilla root bundle, which WP_Http already hands to curl. */
+export const CA_BUNDLE_VFS = `${WP_VFS}/wp-includes/certificates/ca-bundle.crt`;
+
 export const SQLITE_PLUGIN = "sqlite-database-integration";
 export const DB_FILE = join(WP_DIR, "wp-content", "database", ".ht.sqlite");
-
-/** PHP sources copied into the install by `bun run setup`. */
-export const PHP_DIR = join(ROOT, "php");
 
 /**
  * Which database WordPress runs on. SQLite is the default because it needs
@@ -38,11 +40,6 @@ export const MYSQL = {
   password: process.env.MYSQL_PASSWORD ?? "wordpress",
   database: process.env.MYSQL_DATABASE ?? "wordpress",
 } as const;
-
-export function mysqlUrl(database: string = MYSQL.database): string {
-  const { user, password, host, port } = MYSQL;
-  return `mysql://${user}:${encodeURIComponent(password)}@${host}:${port}/${database}`;
-}
 
 /** Records in wp-config.php which database it was generated for. */
 export const driverMarker = (driver: DbDriver) => `/* bun-wordpress:driver=${driver} */`;

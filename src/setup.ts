@@ -1,11 +1,12 @@
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createInterpreter } from "bun-php";
-import { createMysql, createSpawnHandler } from "./db";
+import { tcpReachable } from "./net";
 import {
-  CACHE_DIR, DB_DRIVER, DB_FILE, DOWNLOADS, driverMarker, MYSQL, ORIGIN, PHP_DIR,
+  CACHE_DIR, DB_DRIVER, DB_FILE, DOWNLOADS, driverMarker, MYSQL, ORIGIN,
   SITE, SQLITE_PLUGIN, WP_DIR, WP_VFS,
 } from "./paths";
+import { runtimeOptions } from "./php";
 import { unzipTo } from "./unzip";
 
 const log = (msg: string) => console.log(`  ${msg}`);
@@ -53,29 +54,23 @@ async function fetchFiles() {
   }
 }
 
-/** Copy one of the PHP sources in `php/` into the install. */
-async function installPhp(source: string, destination: string) {
-  await Bun.write(join(WP_DIR, destination), Bun.file(join(PHP_DIR, source)));
-  log(`${destination} installed`);
-}
-
 /**
- * Install the database drop-in.
- *
- * SQLite uses the plugin's own `db.copy`, which carries a
+ * Install the SQLite drop-in: the plugin's own `db.copy` carries a
  * `{SQLITE_IMPLEMENTATION_FOLDER_PATH}` placeholder but falls back to
  * `__DIR__ . '/plugins/sqlite-database-integration'` — exactly where the plugin
- * lives, so a verbatim copy resolves itself. MySQL uses ours, which forwards
- * every statement over the bridge.
+ * lives, so a verbatim copy resolves itself. MySQL needs none: stock wpdb
+ * reaches the server over mysqli.
  */
 async function installDropIn() {
+  const dropIn = join(WP_DIR, "wp-content/db.php");
   if (DB_DRIVER === "mysql") {
-    await installPhp("bun-mysql-db.php", "wp-content/db.php");
+    // Left over from a SQLite install, it would shadow mysqli.
+    rmSync(dropIn, { force: true });
     return;
   }
   mkdirSync(join(WP_DIR, "wp-content/database"), { recursive: true });
   const source = join(WP_DIR, "wp-content/plugins", SQLITE_PLUGIN, "db.copy");
-  await Bun.write(join(WP_DIR, "wp-content/db.php"), Bun.file(source));
+  await Bun.write(dropIn, Bun.file(source));
   log("wp-content/db.php installed (sqlite)");
 }
 
@@ -103,7 +98,7 @@ async function writeConfig() {
     "AUTH_SALT", "SECURE_AUTH_SALT", "LOGGED_IN_SALT", "NONCE_SALT",
   ].map(k => `define( '${k}', '${salt()}' );`).join("\n");
 
-  // On MySQL these reach the server; on SQLite they are inert, but WordPress
+  // On MySQL wpdb dials these itself; on SQLite they are inert, but WordPress
   // refuses to boot unless every one of them is defined.
   const database =
     DB_DRIVER === "mysql"
@@ -112,9 +107,8 @@ async function writeConfig() {
 
   const intro =
     DB_DRIVER === "mysql"
-      ? `The database is MySQL, reached through wp-content/db.php, which forwards
- * every statement over the Bun bridge. DB_HOST is recorded for reference only:
- * the connection is opened by Bun, not by PHP.`
+      ? `The database is MySQL at DB_HOST, reached by WordPress's own mysqli
+ * over the socket shim in src/net.ts.`
       : `The database is SQLite, served through the sqlite-database-integration
  * drop-in at wp-content/db.php.`;
 
@@ -138,18 +132,22 @@ $table_prefix = 'wp_';
 define( 'WP_HOME', '${ORIGIN}' );
 define( 'WP_SITEURL', '${ORIGIN}' );
 
-// WP-Cron fires a loopback HTTP request back into this same server. The fetch
-// bridge makes that reachable, which is exactly the problem: there is one PHP
-// instance, so the loopback would queue behind the request that spawned it.
+// WP-Cron fires a loopback HTTP request back into this same server: there is
+// one PHP instance, so it would queue behind the request that spawned it until
+// curl gives up.
 define( 'DISABLE_WP_CRON', true );
-
-// A backstop, not a wall: mu-plugins/bun-fetch.php answers on pre_http_request,
-// which WP_Http checks before this. If that plugin ever fails to load, requests
-// fail fast here instead of hanging on a socket that cannot connect.
-define( 'WP_HTTP_BLOCK_EXTERNAL', true );
 
 // Core updates would rewrite the install underneath the running server.
 define( 'AUTOMATIC_UPDATER_DISABLED', true );
+
+// wasm PHP resolves every hostname to a placeholder 172.29.x.x address, which
+// wp_safe_remote_get() would reject as private; trust hostnames, keep the IP check.
+$GLOBALS['wp_filter']['http_request_host_is_external'][10]['bun-wordpress'] = array(
+\t'function'      => static function ( $external, $host ) {
+\t\treturn $external || ( 'localhost' !== $host && ! filter_var( $host, FILTER_VALIDATE_IP ) );
+\t},
+\t'accepted_args' => 2,
+);
 
 // Errors are reported to the server through PHPResponse.errors rather than
 // rendered into the page: inline warnings emit output before headers are sent,
@@ -167,22 +165,9 @@ require_once ABSPATH . 'wp-settings.php';
   log(`wp-config.php written (${DB_DRIVER})`);
 }
 
-/** Has WordPress already been installed into whichever database is configured? */
+/** SQLite shows on disk; MySQL is left to the installer's own is_blog_installed(). */
 async function isInstalled(): Promise<boolean> {
-  if (DB_DRIVER === "sqlite") return await Bun.file(DB_FILE).exists();
-
-  const sql = createMysql();
-  try {
-    const rows = await sql.unsafe(
-      "select option_value from wp_options where option_name = 'siteurl' limit 1",
-    );
-    return Array.isArray(rows) && rows.length > 0;
-  } catch {
-    // No tables yet, which is exactly what an uninstalled database looks like.
-    return false;
-  } finally {
-    await sql.end();
-  }
+  return DB_DRIVER === "sqlite" && (await Bun.file(DB_FILE).exists());
 }
 
 /**
@@ -193,6 +178,9 @@ async function install() {
   if (await isInstalled()) {
     log(`database already installed (${DB_DRIVER})`);
     return;
+  }
+  if (DB_DRIVER === "mysql" && !(await tcpReachable(MYSQL.host, MYSQL.port))) {
+    throw new Error(`MySQL is not reachable at ${MYSQL.host}:${MYSQL.port} — run \`docker compose up -d\``);
   }
 
   const script = join(WP_DIR, "bun-install.php");
@@ -227,11 +215,8 @@ $wp_rewrite->flush_rules( true );
 echo "installed user_id=" . $result['user_id'] . "\\n";
 `);
 
-  // The bridges have to be here too: the mu-plugin and db.php are already in
-  // place by this point, and a spawn nothing answers hangs the interpreter.
-  const mysql = DB_DRIVER === "mysql" ? createMysql() : undefined;
   try {
-    const php = createInterpreter({ phpVersion: "8.5", spawn: createSpawnHandler({ mysql }) });
+    const php = createInterpreter(runtimeOptions());
     await php.mount(WP_DIR, WP_VFS);
     const { stdout, stderr, exitCode } = await php.cli(["php", `${WP_VFS}/bun-install.php`]);
     if (exitCode !== 0) {
@@ -244,14 +229,12 @@ echo "installed user_id=" . $result['user_id'] . "\\n";
     log(stdout.trim());
   } finally {
     rmSync(script, { force: true });
-    await mysql?.end();
   }
 }
 
 console.log(`Setting up WordPress on Bun (database: ${DB_DRIVER})\n`);
 mkdirSync(CACHE_DIR, { recursive: true });
 await fetchFiles();
-await installPhp("bun-fetch.php", "wp-content/mu-plugins/bun-fetch.php");
 await installDropIn();
 await writeConfig();
 await install();

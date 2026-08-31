@@ -19,6 +19,9 @@ services:
       # which MySQL 8's default strict mode rejects. wpdb::set_sql_mode() strips
       # these per connection; setting it server-side covers the pool too.
       - --sql-mode=NO_ENGINE_SUBSTITUTION
+      # mysqlnd inside wasm would otherwise negotiate TLS with OpenSSL on every
+      # request; on loopback to a container there is nothing to protect.
+      - --tls-version=
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pwordpress"]
       interval: 3s

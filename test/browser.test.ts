@@ -34,8 +34,8 @@ const currentUrl = () => view.evaluate<string>("location.href");
 
 /**
  * Navigate and wait for the load to finish. Leaving a page mid-load makes the
- * next navigation fail with "Frame load interrupted", and admin screens now
- * fetch from wp.org through the bridge, so they settle later than they used to.
+ * next navigation fail with "Frame load interrupted", and admin screens fetch
+ * from wp.org over TLS inside wasm, so they settle later than they used to.
  */
 async function goto(url: string, label: string): Promise<void> {
   await view.navigate(url);
@@ -82,7 +82,7 @@ test("admin login works with real browser cookies", async () => {
   await view.click("#wp-submit");
 
   await waitFor("document.body.classList.contains('wp-admin')", "wp-admin dashboard");
-  // The dashboard pulls from wp.org through the fetch bridge; let it settle
+  // The dashboard pulls from wp.org over the socket shim; let it settle
   // before the next test navigates away.
   await waitFor("document.readyState === 'complete'", "dashboard to finish loading");
   expect(await currentUrl()).toContain("/wp-admin/");
@@ -91,7 +91,9 @@ test("admin login works with real browser cookies", async () => {
   );
   expect(displayName).toBe(SITE.user);
   await shot("3-dashboard");
-});
+  // A cold dashboard fetches from wordpress.org eight times, each over a fresh
+  // TLS handshake inside wasm — more than bun:test's default budget.
+}, 30_000);
 
 test("publishes a post through the block editor", async () => {
   await goto(`${ORIGIN}/wp-admin/post-new.php`, "editor page");
@@ -131,7 +133,7 @@ test("publishes a post through the block editor", async () => {
   expect(await currentUrl()).toBe(result.link);
   expect(await view.evaluate<boolean>(`document.body.textContent.includes('Served by php-wasm on Bun.')`)).toBe(true);
   await shot("5-published-post");
-});
+}, 30_000);
 
 test("static assets all load successfully", async () => {
   await goto(`${ORIGIN}/`, "homepage");
@@ -160,8 +162,8 @@ test("unknown paths 404 through index.php", async () => {
   expect(await res.text()).toContain("</html>");
 });
 
-test("a request suspended in the fetch bridge does not 500 the next one", async () => {
-  // A slow endpoint keeps PHP parked inside the spawn handler, which is the
+test("a request suspended on a socket does not 500 the next one", async () => {
+  // A slow endpoint keeps PHP suspended waiting on a socket, which is the
   // exact window where a second request used to come back as a 500.
   const slow = Bun.serve({
     port: 0,
@@ -174,10 +176,7 @@ test("a request suspended in the fetch bridge does not 500 the next one", async 
   await Bun.write(
     probe,
     `<?php
-    $payload = base64_encode(json_encode(array("url" => "http://localhost:${slow.port}/")));
-    $raw = shell_exec("bun-fetch " . $payload);
-    $res = json_decode(base64_decode(trim($raw)), true);
-    echo "bridge:", base64_decode($res["body"]);
+    echo "probe:", file_get_contents("http://localhost:${slow.port}/");
   `,
   );
 
@@ -189,7 +188,7 @@ test("a request suspended in the fetch bridge does not 500 the next one", async 
     ]);
 
     expect(blocked.status).toBe(200);
-    expect(await blocked.text()).toContain("bridge:slow-response");
+    expect(await blocked.text()).toContain("probe:slow-response");
     expect(concurrent.status).toBe(200);
     expect(await concurrent.text()).toContain("</html>");
   } finally {
